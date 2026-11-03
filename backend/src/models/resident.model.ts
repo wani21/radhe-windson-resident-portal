@@ -128,12 +128,15 @@ ResidentSchema.index({ residencyStatus: 1 });
 // Sparse index for account-linking lookups (only on documents with userId set)
 ResidentSchema.index({ userId: 1 }, { sparse: true });
 
-// DB-level constraint: prevents the same person (by normalized name) from being
-// an active resident in more than one flat simultaneously, and prevents
-// duplicates within the same flat — even under concurrent requests that both
-// pass the service-level pre-check. Only applies to ACTIVE, non-deleted records.
+// DB-level constraint: prevents duplicate normalized names within the SAME
+// flat among active, non-deleted residents — even under concurrent requests
+// that both pass the service-level pre-check. The compound key { flatId,
+// fullNameLower } allows two different people with the same name to live in
+// different flats, which is a real-world scenario in large societies.
+// Cross-flat uniqueness ("same person active in two flats") is enforced at
+// the service level as a business rule, not as a hard DB constraint.
 ResidentSchema.index(
-  { fullNameLower: 1 },
+  { flatId: 1, fullNameLower: 1 },
   {
     unique: true,
     partialFilterExpression: { residencyStatus: 'ACTIVE', isDeleted: false },

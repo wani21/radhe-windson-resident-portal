@@ -469,19 +469,19 @@ describe('Phase 4: Resident & Household Management Tests', () => {
       expect(dupRes.body.error.code).toBe('CONFLICT');
     });
 
-    it('same person active in two flats should return 409', async () => {
+    it('same person name can exist in different flats (compound index allows cross-flat duplicates)', async () => {
       await request(app)
         .post('/api/v1/residents')
         .set('Cookie', adminCookie)
         .send({ fullName: 'Multi Flat', flatId: flatA101Id, residentCategory: 'OWNER', isOccupant: true });
 
-      const dupRes = await request(app)
+      const resB = await request(app)
         .post('/api/v1/residents')
         .set('Cookie', adminCookie)
         .send({ fullName: 'Multi Flat', flatId: flatA102Id, residentCategory: 'OWNER', isOccupant: true });
 
-      expect(dupRes.status).toBe(409);
-      expect(dupRes.body.error.message).toContain('another flat');
+      expect(resB.status).toBe(201);
+      expect(resB.body.data.resident.flatId.flatNumber).toBe('A-102');
     });
   });
 
@@ -863,7 +863,7 @@ describe('Phase 4: Resident & Household Management Tests', () => {
    * 7. Concurrent Duplicate Prevention (DB-Level Unique Index)
    * ------------------------------------------------------------- */
   describe('Concurrent Duplicate Prevention (DB-Level)', () => {
-    it('DB unique index should reject duplicate fullNameLower among active residents', async () => {
+    it('DB compound unique index should reject duplicate name within the SAME flat', async () => {
       // Create first resident directly in DB
       await Resident.create({
         fullName: 'DB Duplicate',
@@ -874,14 +874,14 @@ describe('Phase 4: Resident & Household Management Tests', () => {
         residencyStatus: 'ACTIVE',
       });
 
-      // Attempt to create a second active resident with the same normalized name
-      // directly in DB — the unique index should reject this
+      // Attempt to create a second active resident with the same name in the
+      // SAME flat — the compound unique index { flatId, fullNameLower } rejects this
       let error: any = null;
       try {
         await Resident.create({
           fullName: 'DB Duplicate',
           fullNameLower: 'db duplicate',
-          flatId: new mongoose.Types.ObjectId(flatA102Id),
+          flatId: new mongoose.Types.ObjectId(flatA101Id),
           residentCategory: 'TENANT',
           isOccupant: true,
           residencyStatus: 'ACTIVE',
@@ -893,6 +893,31 @@ describe('Phase 4: Resident & Household Management Tests', () => {
       expect(error).not.toBeNull();
       expect(error.name).toBe('MongoServerError');
       expect(error.code).toBe(11000);
+    });
+
+    it('DB compound unique index should ALLOW same name in DIFFERENT flats', async () => {
+      // Two different people with the same name in different flats — should succeed
+      const r1 = await Resident.create({
+        fullName: 'Common Name',
+        fullNameLower: 'common name',
+        flatId: new mongoose.Types.ObjectId(flatA101Id),
+        residentCategory: 'OWNER',
+        isOccupant: true,
+        residencyStatus: 'ACTIVE',
+      });
+
+      const r2 = await Resident.create({
+        fullName: 'Common Name',
+        fullNameLower: 'common name',
+        flatId: new mongoose.Types.ObjectId(flatB201Id),
+        residentCategory: 'TENANT',
+        isOccupant: true,
+        residencyStatus: 'ACTIVE',
+      });
+
+      expect(r1).toBeDefined();
+      expect(r2).toBeDefined();
+      expect(r1.flatId.toString()).not.toBe(r2.flatId.toString());
     });
 
     it('DB unique index should NOT block inactive (moved-out) residents with same name', async () => {
@@ -1122,8 +1147,8 @@ describe('Phase 4: Resident & Household Management Tests', () => {
    * 10. Name Update Unique Index (Phase 4.1)
    * ------------------------------------------------------------- */
   describe('Name Update Unique Index', () => {
-    it('updating name to match another active resident should return 409', async () => {
-      // Create two residents with different names
+    it('updating name to match another active resident in the SAME flat should return 409', async () => {
+      // Create two residents with different names in the SAME flat
       const r1 = await request(app)
         .post('/api/v1/residents')
         .set('Cookie', adminCookie)
@@ -1132,9 +1157,9 @@ describe('Phase 4: Resident & Household Management Tests', () => {
       const r2 = await request(app)
         .post('/api/v1/residents')
         .set('Cookie', adminCookie)
-        .send({ fullName: 'Unique Name B', flatId: flatA102Id, residentCategory: 'OWNER' });
+        .send({ fullName: 'Unique Name B', flatId: flatA101Id, residentCategory: 'FAMILY_MEMBER' });
 
-      // Try to rename r2 to match r1
+      // Try to rename r2 to match r1 (same flat)
       const res = await request(app)
         .patch(`/api/v1/residents/${r2.body.data.resident._id}`)
         .set('Cookie', adminCookie)
@@ -1142,6 +1167,28 @@ describe('Phase 4: Resident & Household Management Tests', () => {
 
       expect(res.status).toBe(409);
       expect(res.body.error.code).toBe('CONFLICT');
+    });
+
+    it('updating name to match a resident in a DIFFERENT flat should succeed', async () => {
+      // Same name in different flats is allowed by the compound index
+      const r1 = await request(app)
+        .post('/api/v1/residents')
+        .set('Cookie', adminCookie)
+        .send({ fullName: 'Shared Name', flatId: flatA101Id, residentCategory: 'OWNER' });
+
+      const r2 = await request(app)
+        .post('/api/v1/residents')
+        .set('Cookie', adminCookie)
+        .send({ fullName: 'Other Name', flatId: flatA102Id, residentCategory: 'OWNER' });
+
+      // Rename r2 to match r1 (different flat) — should succeed
+      const res = await request(app)
+        .patch(`/api/v1/residents/${r2.body.data.resident._id}`)
+        .set('Cookie', adminCookie)
+        .send({ fullName: 'Shared Name' });
+
+      expect(res.status).toBe(200);
+      expect(res.body.data.resident.fullName).toBe('Shared Name');
     });
 
     it('updating name to a unique value should succeed', async () => {
@@ -1157,6 +1204,294 @@ describe('Phase 4: Resident & Household Management Tests', () => {
 
       expect(res.status).toBe(200);
       expect(res.body.data.resident.fullName).toBe('Completely New Name');
+    });
+  });
+
+  /* -------------------------------------------------------------
+   * 11. Occupancy Sync Verification (Phase 4.1)
+   * ------------------------------------------------------------- */
+  describe('Occupancy Sync Verification', () => {
+    it('occupancy should be correct after sequential create then move-out on same flat', async () => {
+      // Create owner
+      const ownerRes = await request(app)
+        .post('/api/v1/residents')
+        .set('Cookie', adminCookie)
+        .send({ fullName: 'Sync Owner', flatId: flatA101Id, residentCategory: 'OWNER', isOccupant: true });
+      expect(ownerRes.status).toBe(201);
+
+      let flatRes = await request(app)
+        .get(`/api/v1/flats/${flatA101Id}`)
+        .set('Cookie', adminCookie);
+      expect(flatRes.body.data.flat.occupancyStatus).toBe('OCCUPIED');
+
+      // Move out
+      await request(app)
+        .post(`/api/v1/residents/${ownerRes.body.data.resident._id}/move-out`)
+        .set('Cookie', adminCookie);
+
+      flatRes = await request(app)
+        .get(`/api/v1/flats/${flatA101Id}`)
+        .set('Cookie', adminCookie);
+      expect(flatRes.body.data.flat.occupancyStatus).toBe('VACANT');
+    });
+
+    it('occupancy should be correct after create, reassign, then create replacement', async () => {
+      // Create owner in A-101
+      const ownerRes = await request(app)
+        .post('/api/v1/residents')
+        .set('Cookie', adminCookie)
+        .send({ fullName: 'Reassign Sync', flatId: flatA101Id, residentCategory: 'OWNER', isOccupant: true });
+
+      // A-101 should be OCCUPIED
+      let flatA = await request(app).get(`/api/v1/flats/${flatA101Id}`).set('Cookie', adminCookie);
+      expect(flatA.body.data.flat.occupancyStatus).toBe('OCCUPIED');
+
+      // B-201 should be VACANT
+      let flatB = await request(app).get(`/api/v1/flats/${flatB201Id}`).set('Cookie', adminCookie);
+      expect(flatB.body.data.flat.occupancyStatus).toBe('VACANT');
+
+      // Reassign to B-201
+      await request(app)
+        .post(`/api/v1/residents/${ownerRes.body.data.resident._id}/reassign`)
+        .set('Cookie', adminCookie)
+        .send({ newFlatId: flatB201Id });
+
+      // A-101 should now be VACANT
+      flatA = await request(app).get(`/api/v1/flats/${flatA101Id}`).set('Cookie', adminCookie);
+      expect(flatA.body.data.flat.occupancyStatus).toBe('VACANT');
+
+      // B-201 should now be OCCUPIED
+      flatB = await request(app).get(`/api/v1/flats/${flatB201Id}`).set('Cookie', adminCookie);
+      expect(flatB.body.data.flat.occupancyStatus).toBe('OCCUPIED');
+
+      // Create a new resident in A-101
+      await request(app)
+        .post('/api/v1/residents')
+        .set('Cookie', adminCookie)
+        .send({ fullName: 'Replacement Owner', flatId: flatA101Id, residentCategory: 'OWNER', isOccupant: true });
+
+      // A-101 should be OCCUPIED again
+      flatA = await request(app).get(`/api/v1/flats/${flatA101Id}`).set('Cookie', adminCookie);
+      expect(flatA.body.data.flat.occupancyStatus).toBe('OCCUPIED');
+    });
+
+    it('occupancy should be correct after delete then recreate', async () => {
+      const createRes = await request(app)
+        .post('/api/v1/residents')
+        .set('Cookie', adminCookie)
+        .send({ fullName: 'Delete Sync', flatId: flatA101Id, residentCategory: 'OWNER', isOccupant: true });
+
+      let flatRes = await request(app).get(`/api/v1/flats/${flatA101Id}`).set('Cookie', adminCookie);
+      expect(flatRes.body.data.flat.occupancyStatus).toBe('OCCUPIED');
+
+      // Delete (archive) the resident
+      await request(app)
+        .delete(`/api/v1/residents/${createRes.body.data.resident._id}`)
+        .set('Cookie', adminCookie);
+
+      flatRes = await request(app).get(`/api/v1/flats/${flatA101Id}`).set('Cookie', adminCookie);
+      expect(flatRes.body.data.flat.occupancyStatus).toBe('VACANT');
+
+      // Recreate
+      await request(app)
+        .post('/api/v1/residents')
+        .set('Cookie', adminCookie)
+        .send({ fullName: 'Delete Sync', flatId: flatA101Id, residentCategory: 'OWNER', isOccupant: true });
+
+      flatRes = await request(app).get(`/api/v1/flats/${flatA101Id}`).set('Cookie', adminCookie);
+      expect(flatRes.body.data.flat.occupancyStatus).toBe('OCCUPIED');
+    });
+  });
+
+  /* -------------------------------------------------------------
+   * 12. Comprehensive Privacy Audit (Phase 4.1)
+   * ------------------------------------------------------------- */
+  describe('Comprehensive Privacy Audit Across All Endpoints', () => {
+    it('SECURITY should not see email/phone on GET /residents (list)', async () => {
+      await request(app)
+        .post('/api/v1/residents')
+        .set('Cookie', adminCookie)
+        .send({ fullName: 'Audit List', email: 'auditlist@test.com', phone: '9990001111', flatId: flatA101Id, residentCategory: 'OWNER', isOccupant: true });
+
+      const res = await request(app).get('/api/v1/residents').set('Cookie', securityCookie);
+      const r = res.body.data.residents.find((x: any) => x.fullName === 'Audit List');
+      expect(r.email).toBeUndefined();
+      expect(r.phone).toBeUndefined();
+    });
+
+    it('SECURITY should not see email/phone on GET /residents/:id (detail)', async () => {
+      const createRes = await request(app)
+        .post('/api/v1/residents')
+        .set('Cookie', adminCookie)
+        .send({ fullName: 'Audit Detail', email: 'auditdetail@test.com', phone: '9990002222', flatId: flatA101Id, residentCategory: 'OWNER', isOccupant: true });
+
+      const res = await request(app)
+        .get(`/api/v1/residents/${createRes.body.data.resident._id}`)
+        .set('Cookie', securityCookie);
+
+      expect(res.body.data.resident.email).toBeUndefined();
+      expect(res.body.data.resident.phone).toBeUndefined();
+    });
+
+    it('SECURITY should not see email/phone on GET /flats/:flatId/residents', async () => {
+      await request(app)
+        .post('/api/v1/residents')
+        .set('Cookie', adminCookie)
+        .send({ fullName: 'Audit Flat', email: 'auditflat@test.com', phone: '9990003333', flatId: flatA101Id, residentCategory: 'OWNER', isOccupant: true });
+
+      const res = await request(app)
+        .get(`/api/v1/flats/${flatA101Id}/residents`)
+        .set('Cookie', securityCookie);
+
+      const r = res.body.data.residents.find((x: any) => x.fullName === 'Audit Flat');
+      expect(r.email).toBeUndefined();
+      expect(r.phone).toBeUndefined();
+    });
+
+    it('RESIDENT (not linked) should not see email/phone on any read endpoint', async () => {
+      const createRes = await request(app)
+        .post('/api/v1/residents')
+        .set('Cookie', adminCookie)
+        .send({ fullName: 'Audit Resident', email: 'auditresident@test.com', phone: '9990004444', flatId: flatA101Id, residentCategory: 'OWNER', isOccupant: true });
+
+      // List
+      const listRes = await request(app).get('/api/v1/residents').set('Cookie', residentCookie);
+      const listR = listRes.body.data.residents.find((x: any) => x.fullName === 'Audit Resident');
+      expect(listR.email).toBeUndefined();
+      expect(listR.phone).toBeUndefined();
+
+      // Detail
+      const detailRes = await request(app)
+        .get(`/api/v1/residents/${createRes.body.data.resident._id}`)
+        .set('Cookie', residentCookie);
+      expect(detailRes.body.data.resident.email).toBeUndefined();
+      expect(detailRes.body.data.resident.phone).toBeUndefined();
+
+      // By flat
+      const flatRes = await request(app)
+        .get(`/api/v1/flats/${flatA101Id}/residents`)
+        .set('Cookie', residentCookie);
+      const flatR = flatRes.body.data.residents.find((x: any) => x.fullName === 'Audit Resident');
+      expect(flatR.email).toBeUndefined();
+      expect(flatR.phone).toBeUndefined();
+    });
+
+    it('COMMITTEE_MEMBER should see email/phone on all read endpoints', async () => {
+      const createRes = await request(app)
+        .post('/api/v1/residents')
+        .set('Cookie', adminCookie)
+        .send({ fullName: 'Audit Committee', email: 'auditcommittee@test.com', phone: '9990005555', flatId: flatA101Id, residentCategory: 'OWNER', isOccupant: true });
+
+      // List
+      const listRes = await request(app).get('/api/v1/residents').set('Cookie', committeeCookie);
+      const listR = listRes.body.data.residents.find((x: any) => x.fullName === 'Audit Committee');
+      expect(listR.email).toBe('auditcommittee@test.com');
+      expect(listR.phone).toBe('9990005555');
+
+      // Detail
+      const detailRes = await request(app)
+        .get(`/api/v1/residents/${createRes.body.data.resident._id}`)
+        .set('Cookie', committeeCookie);
+      expect(detailRes.body.data.resident.email).toBe('auditcommittee@test.com');
+      expect(detailRes.body.data.resident.phone).toBe('9990005555');
+
+      // By flat
+      const flatRes = await request(app)
+        .get(`/api/v1/flats/${flatA101Id}/residents`)
+        .set('Cookie', committeeCookie);
+      const flatR = flatRes.body.data.residents.find((x: any) => x.fullName === 'Audit Committee');
+      expect(flatR.email).toBe('auditcommittee@test.com');
+      expect(flatR.phone).toBe('9990005555');
+    });
+
+    it('SOCIETY_ADMIN should see email/phone on all read endpoints', async () => {
+      const createRes = await request(app)
+        .post('/api/v1/residents')
+        .set('Cookie', adminCookie)
+        .send({ fullName: 'Audit Admin', email: 'auditadmin@test.com', phone: '9990006666', flatId: flatA101Id, residentCategory: 'OWNER', isOccupant: true });
+
+      // List
+      const listRes = await request(app).get('/api/v1/residents').set('Cookie', adminCookie);
+      const listR = listRes.body.data.residents.find((x: any) => x.fullName === 'Audit Admin');
+      expect(listR.email).toBe('auditadmin@test.com');
+      expect(listR.phone).toBe('9990006666');
+
+      // Detail
+      const detailRes = await request(app)
+        .get(`/api/v1/residents/${createRes.body.data.resident._id}`)
+        .set('Cookie', adminCookie);
+      expect(detailRes.body.data.resident.email).toBe('auditadmin@test.com');
+      expect(detailRes.body.data.resident.phone).toBe('9990006666');
+    });
+
+    it('write endpoints should strip internal fields (userId, isDeleted, deletedAt, __v) from responses', async () => {
+      // Create
+      const createRes = await request(app)
+        .post('/api/v1/residents')
+        .set('Cookie', adminCookie)
+        .send({ fullName: 'Write Audit', flatId: flatA101Id, residentCategory: 'OWNER', isOccupant: true });
+      expect(createRes.body.data.resident.userId).toBeUndefined();
+      expect(createRes.body.data.resident.isDeleted).toBeUndefined();
+      expect(createRes.body.data.resident.deletedAt).toBeUndefined();
+      expect(createRes.body.data.resident.__v).toBeUndefined();
+
+      // Update
+      const updateRes = await request(app)
+        .patch(`/api/v1/residents/${createRes.body.data.resident._id}`)
+        .set('Cookie', adminCookie)
+        .send({ phone: '9990007777' });
+      expect(updateRes.body.data.resident.userId).toBeUndefined();
+      expect(updateRes.body.data.resident.isDeleted).toBeUndefined();
+
+      // Move-out
+      const moveOutRes = await request(app)
+        .post(`/api/v1/residents/${createRes.body.data.resident._id}/move-out`)
+        .set('Cookie', adminCookie);
+      expect(moveOutRes.body.data.resident.userId).toBeUndefined();
+      expect(moveOutRes.body.data.resident.isDeleted).toBeUndefined();
+    });
+  });
+
+  /* -------------------------------------------------------------
+   * 13. API-Level Same Name in Different Flats (Phase 4.1)
+   * ------------------------------------------------------------- */
+  describe('API-Level Same Name in Different Flats', () => {
+    it('API should allow creating residents with same name in different flats', async () => {
+      // Create "Same Name" in Wing A
+      const resA = await request(app)
+        .post('/api/v1/residents')
+        .set('Cookie', adminCookie)
+        .send({ fullName: 'Same Name', flatId: flatA101Id, residentCategory: 'OWNER', isOccupant: true });
+      expect(resA.status).toBe(201);
+
+      // Create "Same Name" in Wing B (different flat — should succeed)
+      const resB = await request(app)
+        .post('/api/v1/residents')
+        .set('Cookie', adminCookie)
+        .send({ fullName: 'Same Name', flatId: flatB201Id, residentCategory: 'OWNER', isOccupant: true });
+      expect(resB.status).toBe(201);
+
+      // Both should exist
+      const dirRes = await request(app)
+        .get('/api/v1/residents?residencyStatus=ACTIVE')
+        .set('Cookie', adminCookie);
+      const sameNameResidents = dirRes.body.data.residents.filter((x: any) => x.fullName === 'Same Name');
+      expect(sameNameResidents.length).toBe(2);
+    });
+
+    it('API should still reject duplicate name in the SAME flat', async () => {
+      await request(app)
+        .post('/api/v1/residents')
+        .set('Cookie', adminCookie)
+        .send({ fullName: 'Same Flat Dup', flatId: flatA101Id, residentCategory: 'OWNER', isOccupant: true });
+
+      const dupRes = await request(app)
+        .post('/api/v1/residents')
+        .set('Cookie', adminCookie)
+        .send({ fullName: 'same flat dup', flatId: flatA101Id, residentCategory: 'TENANT' });
+
+      expect(dupRes.status).toBe(409);
+      expect(dupRes.body.error.code).toBe('CONFLICT');
     });
   });
 });

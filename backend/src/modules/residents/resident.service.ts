@@ -1,7 +1,7 @@
 import { Resident, IResident, ResidentCategory } from '../../models/resident.model';
 import { Flat } from '../../models/flat.model';
 import { Building } from '../../models/building.model';
-import { ConflictError, NotFoundError, BadRequestError } from '../../utils/errors';
+import { ConflictError, NotFoundError, BadRequestError, AppError } from '../../utils/errors';
 import {
   CreateResidentInput,
   UpdateResidentInput,
@@ -35,21 +35,18 @@ export class ResidentService {
    * always derived from resident records, never set directly by the client.
    */
   async syncFlatOccupancy(flatId: string): Promise<void> {
-    const flat = await Flat.findOne({ _id: flatId, isDeleted: false });
-    if (!flat) return; // Flat may have been archived; nothing to sync
-
     // Count active occupants by category atomically — avoids loading
     // full documents and reduces the race window for concurrent operations.
     const [tenantCount, nonTenantCount] = await Promise.all([
       Resident.countDocuments({
-        flatId: flat._id,
+        flatId,
         residencyStatus: 'ACTIVE',
         isOccupant: true,
         isDeleted: false,
         residentCategory: 'TENANT',
       }),
       Resident.countDocuments({
-        flatId: flat._id,
+        flatId,
         residencyStatus: 'ACTIVE',
         isOccupant: true,
         isDeleted: false,
@@ -57,22 +54,27 @@ export class ResidentService {
       }),
     ]);
 
-    let newStatus: 'VACANT' | 'OCCUPIED' | 'TENANTED' = 'VACANT';
-
     // Authoritative occupancy derivation:
     //  - Any active tenant occupant → TENANTED (takes precedence)
     //  - Active non-tenant occupants (owner/family) → OCCUPIED
     //  - No active occupants → VACANT
+    let newStatus: 'VACANT' | 'OCCUPIED' | 'TENANTED' = 'VACANT';
     if (tenantCount > 0) {
       newStatus = 'TENANTED';
     } else if (nonTenantCount > 0) {
       newStatus = 'OCCUPIED';
     }
 
-    if (flat.occupancyStatus !== newStatus) {
-      flat.occupancyStatus = newStatus;
-      await flat.save();
-    }
+    // Atomic write — only updates the flat if the status actually changed.
+    // Using updateOne instead of load-then-save eliminates the Mongoose
+    // document hydration step and reduces the race window. The count is a
+    // point-in-time read; if a concurrent operation changes residents between
+    // the count and this write, the next sync (triggered by that operation)
+    // will correct the value. This is self-correcting without transactions.
+    await Flat.updateOne(
+      { _id: flatId, isDeleted: false, occupancyStatus: { $ne: newStatus } },
+      { $set: { occupancyStatus: newStatus } }
+    );
   }
 
   /**
@@ -251,19 +253,11 @@ export class ResidentService {
       );
     }
 
-    // 4. Check if the person is already active in a different flat
-    const existingInOtherFlat = await Resident.findOne({
-      flatId: { $ne: flat._id },
-      residencyStatus: 'ACTIVE',
-      isDeleted: false,
-      fullName: { $regex: namePattern },
-    });
-
-    if (existingInOtherFlat) {
-      throw new ConflictError(
-        `Resident '${trimmedName}' is already active in another flat. Use the reassignment workflow to move them.`
-      );
-    }
+    // Note: Cross-flat uniqueness (same name in a different flat) is intentionally
+    // NOT enforced. Two different people may share a name — the compound unique
+    // index { flatId, fullNameLower } prevents duplicates within the same flat
+    // at the DB level, and the reassignment workflow handles moving a person
+    // between flats.
 
     // 5. Create the resident record
     let resident;
@@ -282,12 +276,12 @@ export class ResidentService {
         userId: null,
       });
     } catch (err: any) {
-      // DB-level unique index on { fullNameLower: 1 } catches concurrent
-      // duplicate requests that both passed the service-level pre-check.
+      // DB-level compound unique index on { flatId, fullNameLower } catches
+      // concurrent duplicate requests within the same flat that both passed
+      // the service-level pre-check.
       if (err.name === 'MongoServerError' && err.code === 11000) {
-        const keyName = err.keyValue?.fullNameLower || trimmedName;
         throw new ConflictError(
-          `An active resident named '${keyName}' already exists. ` +
+          `An active resident named '${trimmedName}' already exists in this flat. ` +
           `This may be a concurrent request — please verify and retry if needed.`
         );
       }
@@ -337,12 +331,12 @@ export class ResidentService {
     try {
       await resident.save();
     } catch (err: any) {
-      // DB-level unique index on { fullNameLower: 1 } catches name changes
-      // that would create a duplicate active resident.
+      // DB-level compound unique index on { flatId, fullNameLower } catches
+      // name changes that would create a duplicate within the same flat.
       if (err.name === 'MongoServerError' && err.code === 11000) {
         throw new ConflictError(
-          'Another active resident with this name already exists. ' +
-          'Duplicate names are not permitted among active residents.'
+          'Another active resident with this name already exists in this flat. ' +
+          'Duplicate names within the same flat are not permitted.'
         );
       }
       throw err;
@@ -395,13 +389,6 @@ export class ResidentService {
    * Preserves history by marking the current record as INACTIVE with a move-out
    * date, then creating a new ACTIVE record linked to the target flat. Both flats
    * have their occupancy re-synchronized.
-   */
-  /**
-   * Reassign a resident to a new flat.
-   *
-   * Preserves history by marking the current record as INACTIVE with a move-out
-   * date, then creating a new ACTIVE record linked to the target flat. Both flats
-   * have their occupancy re-synchronized.
    *
    * Concurrency safety:
    *  1. All validation is done before any modification (flat existence, same-flat
@@ -412,6 +399,8 @@ export class ResidentService {
    *  3. If the new record creation fails (e.g., concurrent duplicate caught by
    *     the DB unique index), the old residency is re-activated as a compensating
    *     action so the resident is not left without an active residency.
+   *  4. If the compensating action itself fails, a critical 500 error is thrown
+   *     so the admin knows manual intervention is required.
    */
   async reassign(id: string, input: ReassignInput): Promise<IResident> {
     // 1. Load current resident (read-only, no modification yet)
@@ -480,10 +469,36 @@ export class ResidentService {
     } catch (err: any) {
       // Compensating action: re-activate the old residency so the resident
       // is not left in an inconsistent state (moved out but not re-housed).
-      await Resident.findByIdAndUpdate(id, {
-        $set: { residencyStatus: 'ACTIVE', moveOutDate: null },
-      });
+      let compensationSucceeded = false;
+      try {
+        const restored = await Resident.findByIdAndUpdate(
+          id,
+          { $set: { residencyStatus: 'ACTIVE', moveOutDate: null } },
+          { new: true }
+        );
+        compensationSucceeded = !!restored;
+      } catch (compensateErr) {
+        // Compensation failed — the resident is left INACTIVE without an
+        // active residency. This is a critical state requiring manual
+        // intervention. Log it and return a clear 500 error.
+        console.error(
+          `CRITICAL: Reassignment compensation failed for resident ${id}. ` +
+          `The resident is now INACTIVE without an active residency. ` +
+          `Original error:`,
+          compensateErr
+        );
+      }
 
+      if (!compensationSucceeded) {
+        throw new AppError(
+          'Reassignment failed and automatic recovery was unsuccessful. ' +
+          'The resident may need manual re-activation. Please contact system administration.',
+          500,
+          'REASSIGNMENT_COMPENSATION_FAILED'
+        );
+      }
+
+      // Compensation succeeded — return the original error to the caller
       if (err.name === 'MongoServerError' && err.code === 11000) {
         throw new ConflictError(
           `A resident named '${trimmedName}' was concurrently registered in the ` +
