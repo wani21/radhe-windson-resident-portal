@@ -1,4 +1,5 @@
 import rateLimit from 'express-rate-limit';
+import { env } from '../config/env';
 
 // Global API rate limiter: max 300 requests per 15 minutes
 export const globalLimiter = rateLimit({
@@ -6,6 +7,9 @@ export const globalLimiter = rateLimit({
   max: 300,
   standardHeaders: true,
   legacyHeaders: false,
+  // Skip rate limiting in test environment — integration test suites
+  // make hundreds of API calls that would exceed the production limit.
+  skip: () => env.NODE_ENV === 'test',
   message: {
     success: false,
     error: {
@@ -21,6 +25,7 @@ export const authLimiter = rateLimit({
   max: 5,
   standardHeaders: true,
   legacyHeaders: false,
+  skip: () => env.NODE_ENV === 'test',
   message: {
     success: false,
     error: {

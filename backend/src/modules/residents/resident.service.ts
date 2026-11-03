@@ -38,20 +38,35 @@ export class ResidentService {
     const flat = await Flat.findOne({ _id: flatId, isDeleted: false });
     if (!flat) return; // Flat may have been archived; nothing to sync
 
-    const activeOccupants = await Resident.find({
-      flatId: flat._id,
-      residencyStatus: 'ACTIVE',
-      isOccupant: true,
-      isDeleted: false,
-    });
+    // Count active occupants by category atomically — avoids loading
+    // full documents and reduces the race window for concurrent operations.
+    const [tenantCount, nonTenantCount] = await Promise.all([
+      Resident.countDocuments({
+        flatId: flat._id,
+        residencyStatus: 'ACTIVE',
+        isOccupant: true,
+        isDeleted: false,
+        residentCategory: 'TENANT',
+      }),
+      Resident.countDocuments({
+        flatId: flat._id,
+        residencyStatus: 'ACTIVE',
+        isOccupant: true,
+        isDeleted: false,
+        residentCategory: { $ne: 'TENANT' },
+      }),
+    ]);
 
     let newStatus: 'VACANT' | 'OCCUPIED' | 'TENANTED' = 'VACANT';
 
-    if (activeOccupants.length > 0) {
-      const hasTenant = activeOccupants.some(
-        (r) => r.residentCategory === 'TENANT'
-      );
-      newStatus = hasTenant ? 'TENANTED' : 'OCCUPIED';
+    // Authoritative occupancy derivation:
+    //  - Any active tenant occupant → TENANTED (takes precedence)
+    //  - Active non-tenant occupants (owner/family) → OCCUPIED
+    //  - No active occupants → VACANT
+    if (tenantCount > 0) {
+      newStatus = 'TENANTED';
+    } else if (nonTenantCount > 0) {
+      newStatus = 'OCCUPIED';
     }
 
     if (flat.occupancyStatus !== newStatus) {
@@ -251,19 +266,33 @@ export class ResidentService {
     }
 
     // 5. Create the resident record
-    const resident = await Resident.create({
-      fullName: input.fullName.trim(),
-      email: input.email || null,
-      phone: input.phone || null,
-      flatId: flat._id,
-      residentCategory: input.residentCategory,
-      isOccupant: input.isOccupant ?? false,
-      relationshipToPrimaryResident: input.relationshipToPrimaryResident || null,
-      residencyStatus: 'ACTIVE',
-      moveInDate: input.moveInDate || null,
-      moveOutDate: null,
-      userId: null,
-    });
+    let resident;
+    try {
+      resident = await Resident.create({
+        fullName: input.fullName.trim(),
+        email: input.email || null,
+        phone: input.phone || null,
+        flatId: flat._id,
+        residentCategory: input.residentCategory,
+        isOccupant: input.isOccupant ?? false,
+        relationshipToPrimaryResident: input.relationshipToPrimaryResident || null,
+        residencyStatus: 'ACTIVE',
+        moveInDate: input.moveInDate || null,
+        moveOutDate: null,
+        userId: null,
+      });
+    } catch (err: any) {
+      // DB-level unique index on { fullNameLower: 1 } catches concurrent
+      // duplicate requests that both passed the service-level pre-check.
+      if (err.name === 'MongoServerError' && err.code === 11000) {
+        const keyName = err.keyValue?.fullNameLower || trimmedName;
+        throw new ConflictError(
+          `An active resident named '${keyName}' already exists. ` +
+          `This may be a concurrent request — please verify and retry if needed.`
+        );
+      }
+      throw err;
+    }
 
     // 6. Synchronize flat occupancy based on active occupants
     await this.syncFlatOccupancy(flat._id.toString());
@@ -274,6 +303,7 @@ export class ResidentService {
   /**
    * Update allow-listed fields on an existing resident.
    * Re-syncs flat occupancy if occupancy-relevant fields change.
+   * Catches DB unique index violations when a name change creates a duplicate.
    */
   async updateResident(id: string, input: UpdateResidentInput): Promise<IResident> {
     const resident = await this.getResidentRaw(id);
@@ -304,7 +334,19 @@ export class ResidentService {
       resident.moveInDate = input.moveInDate;
     }
 
-    await resident.save();
+    try {
+      await resident.save();
+    } catch (err: any) {
+      // DB-level unique index on { fullNameLower: 1 } catches name changes
+      // that would create a duplicate active resident.
+      if (err.name === 'MongoServerError' && err.code === 11000) {
+        throw new ConflictError(
+          'Another active resident with this name already exists. ' +
+          'Duplicate names are not permitted among active residents.'
+        );
+      }
+      throw err;
+    }
 
     if (occupancyRelevant) {
       await this.syncFlatOccupancy(resident.flatId.toString());
@@ -314,23 +356,37 @@ export class ResidentService {
   }
 
   /**
-   * End an active residency — sets status to INACTIVE and records the move-out date.
-   * Synchronizes flat occupancy after the change.
+   * End an active residency using an atomic conditional update.
+   *
+   * The findOneAndUpdate with filter { residencyStatus: 'ACTIVE' } ensures
+   * that only one concurrent move-out request can succeed — if a second
+   * request arrives while the first is still processing, the filter will
+   * no longer match and the second request returns a clear error.
    */
   async moveOut(id: string, input: MoveOutInput): Promise<IResident> {
-    const resident = await this.getResidentRaw(id);
+    const updated = await Resident.findOneAndUpdate(
+      { _id: id, residencyStatus: 'ACTIVE', isDeleted: false },
+      {
+        $set: {
+          residencyStatus: 'INACTIVE',
+          moveOutDate: input.moveOutDate || new Date(),
+        },
+      },
+      { new: true }
+    );
 
-    if (resident.residencyStatus !== 'ACTIVE') {
+    if (!updated) {
+      // Either the resident doesn't exist or is already inactive.
+      const exists = await Resident.findById(id);
+      if (!exists) {
+        throw new NotFoundError(`Resident with ID ${id} not found.`);
+      }
       throw new BadRequestError('This resident is already inactive (moved out).');
     }
 
-    resident.residencyStatus = 'INACTIVE';
-    resident.moveOutDate = input.moveOutDate || new Date();
-    await resident.save();
+    await this.syncFlatOccupancy(updated.flatId.toString());
 
-    await this.syncFlatOccupancy(resident.flatId.toString());
-
-    return await this.populateResident(resident);
+    return await this.populateResident(updated);
   }
 
   /**
@@ -340,14 +396,32 @@ export class ResidentService {
    * date, then creating a new ACTIVE record linked to the target flat. Both flats
    * have their occupancy re-synchronized.
    */
+  /**
+   * Reassign a resident to a new flat.
+   *
+   * Preserves history by marking the current record as INACTIVE with a move-out
+   * date, then creating a new ACTIVE record linked to the target flat. Both flats
+   * have their occupancy re-synchronized.
+   *
+   * Concurrency safety:
+   *  1. All validation is done before any modification (flat existence, same-flat
+   *     check, duplicate check in target flat).
+   *  2. The move-out is an atomic conditional update (findOneAndUpdate with
+   *     residencyStatus: 'ACTIVE' filter) — only one concurrent request can
+   *     succeed.
+   *  3. If the new record creation fails (e.g., concurrent duplicate caught by
+   *     the DB unique index), the old residency is re-activated as a compensating
+   *     action so the resident is not left without an active residency.
+   */
   async reassign(id: string, input: ReassignInput): Promise<IResident> {
+    // 1. Load current resident (read-only, no modification yet)
     const currentResident = await this.getResidentRaw(id);
 
     if (currentResident.residencyStatus !== 'ACTIVE') {
       throw new BadRequestError('Only active residents can be reassigned.');
     }
 
-    // Verify the new flat exists and is active
+    // 2. Verify the new flat exists and is active
     const newFlat = await Flat.findOne({ _id: input.newFlatId, isDeleted: false });
     if (!newFlat) {
       throw new NotFoundError('Target flat does not exist.');
@@ -357,30 +431,69 @@ export class ResidentService {
       throw new BadRequestError('The target flat is the same as the current flat.');
     }
 
+    // 3. Pre-check for duplicate in the target flat (before modifying anything)
+    const trimmedName = currentResident.fullName.trim();
+    const namePattern = new RegExp(`^${escapeRegExp(trimmedName)}$`, 'i');
+    const existingInTarget = await Resident.findOne({
+      flatId: newFlat._id,
+      residencyStatus: 'ACTIVE',
+      isDeleted: false,
+      fullName: { $regex: namePattern },
+    });
+    if (existingInTarget) {
+      throw new ConflictError(
+        `An active resident named '${trimmedName}' already exists in the target flat.`
+      );
+    }
+
     const oldFlatId = currentResident.flatId.toString();
     const moveOutDate = input.moveOutDate || new Date();
 
-    // 1. End the current residency (preserve history)
-    currentResident.residencyStatus = 'INACTIVE';
-    currentResident.moveOutDate = moveOutDate;
-    await currentResident.save();
+    // 4. Atomically end the current residency (conditional on ACTIVE status)
+    const endedResidency = await Resident.findOneAndUpdate(
+      { _id: id, residencyStatus: 'ACTIVE', isDeleted: false },
+      { $set: { residencyStatus: 'INACTIVE', moveOutDate } },
+      { new: true }
+    );
+    if (!endedResidency) {
+      throw new BadRequestError(
+        'This resident was moved out or reassigned by another operation. Please retry.'
+      );
+    }
 
-    // 2. Create a new active residency record in the target flat
-    const newResident = await Resident.create({
-      fullName: currentResident.fullName,
-      email: currentResident.email,
-      phone: currentResident.phone,
-      flatId: newFlat._id,
-      residentCategory: currentResident.residentCategory,
-      isOccupant: currentResident.isOccupant,
-      relationshipToPrimaryResident: currentResident.relationshipToPrimaryResident,
-      residencyStatus: 'ACTIVE',
-      moveInDate: input.moveInDate || moveOutDate,
-      moveOutDate: null,
-      userId: currentResident.userId || null,
-    });
+    // 5. Create the new active residency record in the target flat
+    let newResident;
+    try {
+      newResident = await Resident.create({
+        fullName: currentResident.fullName,
+        email: currentResident.email,
+        phone: currentResident.phone,
+        flatId: newFlat._id,
+        residentCategory: currentResident.residentCategory,
+        isOccupant: currentResident.isOccupant,
+        relationshipToPrimaryResident: currentResident.relationshipToPrimaryResident,
+        residencyStatus: 'ACTIVE',
+        moveInDate: input.moveInDate || moveOutDate,
+        moveOutDate: null,
+        userId: currentResident.userId || null,
+      });
+    } catch (err: any) {
+      // Compensating action: re-activate the old residency so the resident
+      // is not left in an inconsistent state (moved out but not re-housed).
+      await Resident.findByIdAndUpdate(id, {
+        $set: { residencyStatus: 'ACTIVE', moveOutDate: null },
+      });
 
-    // 3. Synchronize occupancy for both flats
+      if (err.name === 'MongoServerError' && err.code === 11000) {
+        throw new ConflictError(
+          `A resident named '${trimmedName}' was concurrently registered in the ` +
+          `target flat. The original residency has been restored. Please retry.`
+        );
+      }
+      throw err;
+    }
+
+    // 6. Synchronize occupancy for both flats
     await this.syncFlatOccupancy(oldFlatId);
     await this.syncFlatOccupancy(newFlat._id.toString());
 
@@ -390,15 +503,22 @@ export class ResidentService {
   /**
    * Soft-delete a resident record (archive). Re-syncs flat occupancy.
    */
+  /**
+   * Soft-delete a resident record (archive) using an atomic conditional update.
+   * Re-syncs flat occupancy.
+   */
   async deleteResident(id: string): Promise<void> {
-    const resident = await this.getResidentRaw(id);
-    const flatId = resident.flatId.toString();
+    const updated = await Resident.findOneAndUpdate(
+      { _id: id, isDeleted: false },
+      { $set: { isDeleted: true, deletedAt: new Date() } },
+      { new: true }
+    );
 
-    resident.isDeleted = true;
-    resident.deletedAt = new Date();
-    await resident.save();
+    if (!updated) {
+      throw new NotFoundError(`Resident with ID ${id} not found.`);
+    }
 
-    await this.syncFlatOccupancy(flatId);
+    await this.syncFlatOccupancy(updated.flatId.toString());
   }
 }
 

@@ -5,6 +5,7 @@ export type ResidencyStatus = 'ACTIVE' | 'INACTIVE';
 
 export interface IResident extends Document {
   fullName: string;
+  fullNameLower: string;
   email?: string | null;
   phone?: string | null;
   flatId: mongoose.Types.ObjectId;
@@ -29,6 +30,13 @@ const ResidentSchema = new Schema<IResident>(
       trim: true,
       minlength: [2, 'Full name must be at least 2 characters'],
       maxlength: [100, 'Full name cannot exceed 100 characters'],
+    },
+    // Derived lowercase field for case-insensitive uniqueness at the DB level.
+    // Set automatically via pre-validate hook; never accepted from client input.
+    fullNameLower: {
+      type: String,
+      trim: true,
+      default: '',
     },
     email: {
       type: String,
@@ -102,6 +110,15 @@ const ResidentSchema = new Schema<IResident>(
   }
 );
 
+// Pre-validate hook: derive fullNameLower from fullName so the DB unique index
+// can enforce case-insensitive uniqueness among active, non-deleted residents.
+ResidentSchema.pre('validate', function (next) {
+  if (this.isModified('fullName') || !this.fullNameLower) {
+    this.fullNameLower = this.fullName.trim().replace(/\s+/g, ' ').toLowerCase();
+  }
+  next();
+});
+
 // Index for querying active residents within a flat
 ResidentSchema.index({ flatId: 1, residencyStatus: 1 });
 
@@ -110,5 +127,17 @@ ResidentSchema.index({ residencyStatus: 1 });
 
 // Sparse index for account-linking lookups (only on documents with userId set)
 ResidentSchema.index({ userId: 1 }, { sparse: true });
+
+// DB-level constraint: prevents the same person (by normalized name) from being
+// an active resident in more than one flat simultaneously, and prevents
+// duplicates within the same flat — even under concurrent requests that both
+// pass the service-level pre-check. Only applies to ACTIVE, non-deleted records.
+ResidentSchema.index(
+  { fullNameLower: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { residencyStatus: 'ACTIVE', isDeleted: false },
+  }
+);
 
 export const Resident = mongoose.model<IResident>('Resident', ResidentSchema);
