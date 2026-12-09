@@ -9,6 +9,8 @@
     "build": "rimraf dist && tsc",
     "start": "node dist/server.js",
     "seed:admin": "ts-node-dev --transpile-only src/scripts/seedAdmin.ts",
+    "seed:roles": "ts-node-dev --transpile-only src/scripts/seedRoles.ts",
+    "seed:demo": "ts-node-dev --transpile-only src/scripts/seedFullDemo.ts",
     "test": "vitest run"
   },
   "dependencies": {
